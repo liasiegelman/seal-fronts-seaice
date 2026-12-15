@@ -26,6 +26,8 @@ python scripts/fig5_timeseries.py
 python scripts/figS_n_profiles.py
 python scripts/figS_mc_summary.py
 python scripts/figS_sections_biweekly.py
+python scripts/figS_vht_tfreeze.py
+python scripts/rev_vht_tfreeze_shelf.py
 
 # 4. Numbers quoted in the text
 python scripts/paper_numbers.py

@@ -8,6 +8,11 @@ Outputs: config.OMEGA_NC     reference solution (w, VHF, WB, WS) forced by the
 
 Usage (from the repository root):
     python scripts/06_omega_vht.py [--workers N] [--skip-mc]
+                                   [--bottom-bc fixed|zero_gradient]
+
+--bottom-bc zero_gradient imposes w_z = 0 at the bottom of the grid instead of
+w = 0 (published results); outputs then get the suffix "_bottom_zero_gradient"
+so that the reference files are not overwritten.
 
 Each realization takes ~1.5 min on one core (7 chunks x 2000 SOR
 iterations); the 51 inversions of the ensemble are independent and can be
@@ -30,16 +35,22 @@ def main():
                         help="parallel processes for the Monte Carlo ensemble")
     parser.add_argument("--skip-mc", action="store_true",
                         help="only compute the reference solution")
+    parser.add_argument("--bottom-bc", default=omega.BOTTOM_BC,
+                        choices=["fixed", "zero_gradient"],
+                        help="bottom boundary condition (top is always w = 0)")
     args = parser.parse_args()
+    suffix = "" if args.bottom_bc == "fixed" else f"_bottom_{args.bottom_bc}"
+    omega_nc = config.OMEGA_NC.with_name(config.OMEGA_NC.stem + suffix + ".nc")
+    omega_mc_nc = config.OMEGA_MC_NC.with_name(config.OMEGA_MC_NC.stem + suffix + ".nc")
 
     ds, theta_smooth = omega.load_seal_section(
         config.DS_CLEAN, config.STRAIN_NPZ, config.SEAL_ID)
-    inputs = omega.prepare_omega_inputs(ds)
+    inputs = omega.prepare_omega_inputs(ds, bottom_bc=args.bottom_bc)
 
     # --- reference solution -------------------------------------------------
     ds_out = omega.build_omega_dataset(ds, inputs)
-    ds_out.to_netcdf(config.OMEGA_NC)
-    print(f"saved {config.OMEGA_NC}")
+    ds_out.to_netcdf(omega_nc)
+    print(f"saved {omega_nc}")
     if args.skip_mc:
         return
 
@@ -60,13 +71,14 @@ def main():
         omega_strain_input_name=omega.CONTROL_STRAIN,
         omega_n_realizations=int(strain_real.sizes["realization"]),
         omega_control_realization=omega.CONTROL_STRAIN,
+        omega_bottom_bc=args.bottom_bc,
         mc_sigma_eps=float(sigma_eps),
         **{f"mc_{k}": str(v) for k, v in omega.MC_PARAMS.items()},
     )
     encoding = {v: {"zlib": True, "complevel": 4, "dtype": "float32"}
                 for v in ds_mc.data_vars}
-    ds_mc.to_netcdf(config.OMEGA_MC_NC, encoding=encoding)
-    print(f"saved {config.OMEGA_MC_NC}")
+    ds_mc.to_netcdf(omega_mc_nc, encoding=encoding)
+    print(f"saved {omega_mc_nc}")
 
 
 if __name__ == "__main__":

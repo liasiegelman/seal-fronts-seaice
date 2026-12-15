@@ -59,8 +59,13 @@ BX_EDGE_PATCHES = [
     ((3566e3, 3572e3), (150, 325)),
 ]
 
-# Boundary conditions: reflective (w_z = 0) in depth, fixed (w = 0) at the
-# along-track ends of each chunk.
+# Boundary conditions of the xinvert SOR solver. NB: xinvert does not
+# implement "reflect" for the inversion (only "fixed", "extend", "periodic")
+# and silently treats it as "fixed": the solution therefore has w = 0 at the
+# surface (0 m), at the bottom of the grid (999 m) and at the along-track ends
+# of each chunk. "reflect" is kept so that the published output is reproduced
+# exactly. For w_z = 0 at the bottom use BOTTOM_BC = "zero_gradient" (direct
+# sparse solver, see solve_omega_direct).
 ITER_PARAMS = {
     "BCs": ["reflect", "fixed"],
     "undef": np.nan,
@@ -68,6 +73,11 @@ ITER_PARAMS = {
     "tolerance": 1e-10,
     "printInfo": False,
 }
+
+# Bottom boundary condition of the omega inversion (the top is always w = 0):
+#   "fixed"          w = 0 at 999 m (xinvert SOR; published results)
+#   "zero_gradient"  w_z = 0 at 999 m (direct sparse solve, same stencil)
+BOTTOM_BC = "fixed"
 
 # Monte Carlo ensemble (Methods, "Monte Carlo uncertainty propagation")
 MC_PARAMS = dict(
@@ -128,6 +138,84 @@ def _coeffs_omega_2D(force, dims, coords, mParams, iParams, icbc):
     C = zero + mParams["N2"]
     F = maskF.where(maskF != _UNDEF, _UNDEF)
     return F, initS, (A, B, C)
+
+
+def solve_omega_direct(F, N2, f, dz, dx, bottom_bc="zero_gradient"):
+    """Direct sparse solve of  f^2 w_zz + N^2 w_xx = F  on one (depth, x) chunk.
+
+    Uses the same 5-point stencil as the xinvert SOR solver, including the
+    staggering of the coefficients: with bottom_bc="fixed" it reproduces the
+    SOR solution (rms difference ~0.005 m/day on a 550 km chunk).
+
+    Boundary conditions: w = 0 at the top row, at the first and last columns
+    (chunk ends) and wherever F, N2 or f is NaN; at the bottom row either
+    w = 0 ("fixed") or w_z = 0 ("zero_gradient", second-order ghost point
+    w[ny] = w[ny-2]).
+
+    Parameters
+    ----------
+    F, N2 : numpy.ndarray (ny, nx)
+        Forcing [s-3] and stratification [s-2]; depth first.
+    f : numpy.ndarray (nx,) or (1, nx)
+        Coriolis parameter [s-1].
+    dz, dx : float
+        Grid spacing in depth and along track [m].
+
+    Returns
+    -------
+    numpy.ndarray (ny, nx)
+        w [m s-1], NaN where F is NaN.
+    """
+    import scipy.sparse as sp
+    import scipy.sparse.linalg as spla
+
+    if bottom_bc not in ("fixed", "zero_gradient"):
+        raise ValueError(f"unknown bottom_bc {bottom_bc!r}")
+    F = np.asarray(F, float)
+    ny, nx = F.shape
+    A = np.broadcast_to(np.asarray(f, float).reshape(1, -1) ** 2, F.shape)
+    C = np.asarray(N2, float)
+
+    unk = np.zeros((ny, nx), bool)
+    unk[1:ny - 1, 1:nx - 1] = True
+    if bottom_bc == "zero_gradient":
+        unk[ny - 1, 1:nx - 1] = True
+    unk &= np.isfinite(F) & np.isfinite(C) & np.isfinite(A)
+    idx = -np.ones((ny, nx), int)
+    idx[unk] = np.arange(unk.sum())
+
+    J, I = np.nonzero(unk)
+    k = idx[J, I]
+    bot = J == ny - 1
+    rz, rx = 1.0 / dz ** 2, 1.0 / dx ** 2
+    rows, cols, vals = [k], [k], []
+
+    def couple(r, jj, ii, v):
+        inside = (jj >= 0) & (jj < ny) & (ii >= 0) & (ii < nx)
+        r, jj, ii, v = r[inside], jj[inside], ii[inside], v[inside]
+        c = idx[jj, ii]
+        ok = c >= 0                       # known neighbours are w = 0
+        rows.append(r[ok]); cols.append(c[ok]); vals.append(v[ok])
+
+    # vertical: A[j+1](w[j+1]-w[j]) - A[j](w[j]-w[j-1]); ghost w[ny] = w[ny-2]
+    a_up = A[J, I]
+    a_dn = np.where(bot, A[J, I], A[np.minimum(J + 1, ny - 1), I])
+    couple(k, J - 1, I, a_up * rz * np.where(bot, 2.0, 1.0))
+    couple(k[~bot], J[~bot] + 1, I[~bot], a_dn[~bot] * rz)
+    # horizontal: C[i+1](w[i+1]-w[i]) - C[i](w[i]-w[i-1])
+    c_e = C[J, np.minimum(I + 1, nx - 1)]
+    c_w = C[J, I]
+    couple(k, J, I + 1, c_e * rx)
+    couple(k, J, I - 1, c_w * rx)
+    vals.insert(0, -(a_up + a_dn) * rz - (c_e + c_w) * rx)
+
+    M = sp.csc_matrix((np.concatenate(vals),
+                       (np.concatenate(rows), np.concatenate(cols))),
+                      shape=(k.size, k.size))
+    w = np.zeros((ny, nx))
+    w[unk] = spla.spsolve(M, F[J, I])
+    w[~np.isfinite(F)] = np.nan
+    return w
 
 
 # ---------------------------------------------------------------------------
@@ -199,13 +287,15 @@ def _fill_below_deepest(field, maskprof):
     return xr.where(depth2d > deepest2d, bg2d, f0), background
 
 
-def prepare_omega_inputs(ds):
+def prepare_omega_inputs(ds, bottom_bc=None):
     """Build the fields entering the omega equation (dims depth x distance).
 
     Parameters
     ----------
     ds : xarray.Dataset
         Output of :func:`load_seal_section`.
+    bottom_bc : {"fixed", "zero_gradient"}, optional
+        Bottom boundary condition of the inversion (default BOTTOM_BC).
 
     Returns
     -------
@@ -239,6 +329,7 @@ def prepare_omega_inputs(ds):
         "ess": _gapfill(ds["ess"]),
         "ess_smooth": _gapfill(ds["ess_smooth"]),
         "ds_dist": ds.swap_dims({"time": "distance"}),
+        "bottom_bc": bottom_bc or BOTTOM_BC,
     }
 
 
@@ -283,15 +374,25 @@ def compute_w_vht(inputs, strain, label="", verbose=True):
 
     ds_dist = inputs["ds_dist"]
     out = {k: [] for k in ("W", "VHF", "WB", "WS")}
+    bottom_bc = inputs.get("bottom_bc", BOTTOM_BC)
     for sl in _chunk_slices(ds_dist.sizes["distance"]):
-        W = invert_omega_2D(
-            forcing.isel(distance=sl),
-            dims=["depth", "distance"],
-            coords="cartesian",
-            iParams=ITER_PARAMS,
-            mParams={"N2": inputs["N2"].isel(distance=sl),
-                     "f": inputs["f"].isel(distance=sl)},
-        )
+        if bottom_bc == "fixed":
+            W = invert_omega_2D(
+                forcing.isel(distance=sl),
+                dims=["depth", "distance"],
+                coords="cartesian",
+                iParams=ITER_PARAMS,
+                mParams={"N2": inputs["N2"].isel(distance=sl),
+                         "f": inputs["f"].isel(distance=sl)},
+            )
+        else:
+            Fc = forcing.isel(distance=sl).transpose("depth", "distance")
+            W = Fc.copy(data=solve_omega_direct(
+                Fc.values,
+                inputs["N2"].isel(distance=sl).transpose("depth", "distance").values,
+                inputs["f"].isel(distance=sl).values,
+                dz=float(Fc["depth"].diff("depth")[0]), dx=DX,
+                bottom_bc=bottom_bc))
         if verbose:
             print(f"{label}: max |w| = "
                   f"{np.round(np.nanmax(np.abs(W.values * 86400)), 2)} m/day")
@@ -329,6 +430,8 @@ def build_omega_dataset(ds, inputs, verbose=True):
     ds_out.attrs["strain_source"] = STRAIN_SOURCE
     ds_out.attrs["omega_strain_input_name"] = CONTROL_STRAIN
     ds_out.attrs["omega_strain_scale"] = OMEGA_STRAIN_SCALE
+    ds_out.attrs["omega_top_bc"] = "w = 0 at 0 m"
+    ds_out.attrs["omega_bottom_bc"] = inputs.get("bottom_bc", BOTTOM_BC)
     return ds_out
 
 

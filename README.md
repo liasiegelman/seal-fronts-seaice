@@ -2,7 +2,7 @@
 
 Code to reproduce the analysis and figures of
 
-> Siegelman, L., et al. *Deep submesoscale ocean fronts connect warm Circumpolar Deep Water to Antarctic sea ice during the melt season.* Submitted to *Science Advances*.
+> Siegelman, L., et al. *Deep submesoscale fronts connect warm Circumpolar Deep Water to Antarctic sea ice.* Submitted to *Science Advances* (in revision).
 
 The analysis uses sub-kilometer CTD profiles recorded by an instrumented southern elephant seal (MEOP tag `ct176-04-23`, January–March 2024) in the East Antarctic marginal ice zone. It diagnoses vertical velocity and vertical heat transport (VHT) at submesoscale fronts with a 2D quasi-geostrophic omega equation.
 
@@ -13,7 +13,7 @@ sealfronts/            shared Python package
   config.py            all paths, the seal ID, regime windows and parameters
   seal.py              gridding, gradients, mixed-layer depth and salinity QC of the seal profiles
   along_track.py       sampling of SIC, ERA5 and SO-SLICE strain along the track
-  omega.py             2D omega-equation solver (xinvert), w/VHT, Monte Carlo strain ensemble
+  omega.py             2D omega-equation solver (xinvert, or direct sparse solve), w/VHT, Monte Carlo strain ensemble
   io.py, plotting.py   loading helpers and shared plotting utilities
   maps.py              map helpers for Fig. 1
 scripts/               numbered processing steps, then one script per figure
@@ -39,6 +39,8 @@ environment.yml        conda environment
 | `figS_n_profiles.py` | Extended Data Fig. 2 |
 | `figS_mc_summary.py` | Extended Data Fig. 3 |
 | `figS_sections_biweekly.py` | Extended Data Figs. 4–8 |
+| `figS_vht_tfreeze.py` | Supplementary Fig. S4: mean VHT referenced to the segment-mean temperature vs. the local freezing point |
+| `rev_vht_tfreeze_shelf.py` | revision diagnostics: freezing-point VHT sections and statistics, on-/off-shelf split (RTopo-2, 1000 m isobath) → `figures/revision/` |
 | `paper_numbers.py` | the numbers quoted in the Results, recomputed and printed next to the text values |
 
 ## Installation
@@ -92,11 +94,12 @@ The full run takes about 45 minutes on a 14-core laptop. Step 05 (gap-filling th
   `python scripts/02_clean_seal.py --tags ct158-198-19 ct158-199-19 ct176-04-23 ct176-06-23 ct176-09-23`,
   with the other tags' gridded files in `WORK_DIR`.
 - **Fixed Monte Carlo seed.** The ensemble uses `numpy.random.default_rng(42)`, so results are deterministic.
+- **Omega-equation boundary conditions.** The published solution has $w = 0$ at the surface, at 999 m and at the ends of each ~550 km segment (in `xinvert` 0.1.7 the `'reflect'` option acts as `'fixed'`). `06_omega_vht.py --bottom-bc zero_gradient` instead solves with $\partial w/\partial z = 0$ at the bottom (direct sparse solver, same stencil); its output gets the suffix `_bottom_zero_gradient`. With $w = 0$ at the bottom, the direct solver reproduces the `xinvert` solution (rms difference 0.005 m day⁻¹).
 - **xinvert version.** The omega solver relies on internal helpers of `xinvert` 0.1.7. Use that exact version.
 
 ## Citation
 
-If you use this code, please cite the paper above. <!-- TODO: add DOI and Zenodo archive DOI on acceptance -->
+If you use this code, please cite the paper above and the code archive: https://doi.org/10.5281/zenodo.24569998 (all versions). <!-- TODO: add paper DOI on acceptance -->
 
 ## License
 
